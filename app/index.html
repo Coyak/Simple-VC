@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>Prueba VozLigera - P2P Audio</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-[#181825] text-[#cdd6f4] min-h-screen flex items-center justify-center p-4 font-sans">
+    <div class="w-full max-w-md bg-[#1e1e2e] p-8 rounded-2xl shadow-2xl border border-[#313244]">
+        
+        <header class="text-center mb-8">
+            <h2 class="text-3xl font-light text-[#89b4fa] mb-2 tracking-tight">Simple VC</h2>
+            <div id="status" class="text-xs font-bold uppercase tracking-widest text-[#f38ba8]">
+                Estado: Desconectado
+            </div>
+        </header>
+
+        <div id="setup-area" class="space-y-4 mb-6">
+            <input type="text" id="nombreUsuario" placeholder="Tu Nickname (ej. Koyak)" 
+                class="w-full bg-[#11111b] border border-[#45475a] p-3 rounded-xl focus:border-[#89b4fa] outline-none transition-all">
+            <button id="conectar" 
+                class="w-full bg-[#89b4fa] text-[#11111b] font-bold py-3 rounded-xl hover:opacity-90 active:scale-[0.98] transition-all">
+                Entrar a la Sala
+            </button>
+            <button id="llamar" 
+                class="hidden w-full bg-[#a6e3a1] text-[#11111b] font-bold py-3 rounded-xl hover:opacity-90 active:scale-[0.98] transition-all shadow-lg shadow-[#a6e3a1]/10">
+                📞 Iniciar Llamada P2P
+            </button>
+        </div>
+
+        <div class="space-y-4">
+            <div id="chat" class="h-48 overflow-y-auto bg-[#11111b] p-4 rounded-xl flex flex-col gap-3 scrollbar-hide border border-[#313244]">
+                </div>
+
+            <div class="flex gap-2">
+                <input type="text" id="mensaje" placeholder="Mensaje..." disabled 
+                    class="flex-1 bg-[#11111b] border border-[#45475a] p-3 rounded-xl focus:border-[#89b4fa] outline-none disabled:opacity-50">
+                <button id="enviar" disabled 
+                    class="bg-[#89b4fa] text-[#11111b] p-3 rounded-xl font-bold hover:opacity-90 disabled:opacity-50">
+                    Enviar
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <audio id="audioRemoto" autoplay class="hidden"></audio>
+
+    <script>
+    let ws;
+    let miNombre = "";
+    
+    // 0. Log inicial para confirmar que el script carga
+    console.log("🚀 Script VozLigera cargado. Listo para iniciar.");
+
+    const configuracionRTC = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+    const peerConnection = new RTCPeerConnection(configuracionRTC);
+    let candidatosEnEspera = []; 
+
+    peerConnection.ontrack = (evento) => {
+        console.log("🎵 ¡AUDIO RECIBIDO! Conectando al parlante...");
+        document.getElementById('audioRemoto').srcObject = evento.streams[0];
+    };
+
+    peerConnection.onicecandidate = (evento) => {
+        if (evento.candidate && ws) {
+            console.log("Enviando ruta de red (ICE)...");
+            ws.send(JSON.stringify({ tipo: 'ice', usuario: miNombre, candidato: evento.candidate }));
+        }
+    };
+
+    const btnConectar = document.getElementById('conectar');
+    const btnLlamar = document.getElementById('llamar');
+    
+    btnConectar.onclick = async () => {
+        miNombre = document.getElementById('nombreUsuario').value;
+        if (!miNombre) return alert("Ponte un nombre primero");
+
+        try {
+            console.log("🎤 Intentando acceder al micrófono con alta calidad...");
+            
+            // USAMOS "ideal" para que si el hardware no llega a 48k, no explote
+            const stream = await navigator.mediaDevices.getUserMedia({ 
+                audio: {
+                    echoCancellation: { ideal: false },
+                    noiseSuppression: { ideal: false },
+                    autoGainControl: { ideal: false },
+                    channelCount: { ideal: 2 }, 
+                    sampleRate: { ideal: 48000 }
+                }, 
+                video: false 
+            });
+
+            stream.getTracks().forEach(track => peerConnection.addTrack(track, stream));
+            console.log("🎤 Micrófono conectado con éxito.");
+        } catch (error) {
+            console.error("❌ ERROR CRÍTICO AL PEDIR MICRÓFONO:", error);
+            alert("No se pudo acceder al micrófono. Revisa la consola (F12).");
+            return;
+        }
+
+        // Conexión al servidor Rust
+        ws = new WebSocket('ws://127.0.0.1:3000/ws');
+        
+        ws.onopen = () => {
+            console.log("📡 Conectado al servidor Rust");
+            document.getElementById('status').innerText = 'Estado: Conectado 🚀';
+            document.getElementById('status').style.color = '#a6e3a1';
+            document.getElementById('mensaje').disabled = false;
+            document.getElementById('enviar').disabled = false;
+            btnConectar.style.display = 'none';
+            document.getElementById('nombreUsuario').disabled = true;
+            btnLlamar.style.display = 'block';
+        };
+
+        ws.onmessage = async (evento) => {
+            const paquete = JSON.parse(evento.data);
+            if (paquete.usuario === miNombre) return;
+
+            try {
+                if (paquete.tipo === 'chat') {
+                    mostrarMensaje(paquete.usuario, paquete.texto);
+                } 
+                else if (paquete.tipo === 'oferta') {
+                    // Solo aceptamos ofertas si estamos en estado 'stable' (libres)
+                    if (peerConnection.signalingState !== "stable") {
+                        console.log("⚠️ Ya hay una negociación en curso, ignorando oferta nueva.");
+                        return;
+                    }
+                    console.log("📥 Recibiendo oferta de:", paquete.usuario);
+                    await peerConnection.setRemoteDescription(new RTCSessionDescription(paquete.oferta));
+                    const respuesta = await peerConnection.createAnswer();
+                    await peerConnection.setLocalDescription(respuesta);
+                    ws.send(JSON.stringify({ tipo: 'respuesta', usuario: miNombre, respuesta: respuesta }));
+                    
+                    candidatosEnEspera.forEach(async (c) => await peerConnection.addIceCandidate(c));
+                    candidatosEnEspera = [];
+                } 
+                else if (paquete.tipo === 'respuesta') {
+                    // EL FIX: Solo procesamos la respuesta si estamos esperando una (have-local-offer)
+                    if (peerConnection.signalingState === "have-local-offer") {
+                        console.log("✅ Llamada aceptada por el otro extremo");
+                        await peerConnection.setRemoteDescription(new RTCSessionDescription(paquete.respuesta));
+                    } else {
+                        console.log("⚠️ Se recibió una respuesta pero el estado ya es estable. Ignorando.");
+                    }
+                } 
+                else if (paquete.tipo === 'ice') {
+                    const candidato = new RTCIceCandidate(paquete.candidato);
+                    if (peerConnection.remoteDescription && peerConnection.remoteDescription.type) {
+                        await peerConnection.addIceCandidate(candidato);
+                    } else {
+                        candidatosEnEspera.push(candidato);
+                    }
+                }
+            } catch (err) {
+                console.error("❌ Error en el flujo WebRTC:", err);
+            }
+        };
+    };
+
+    btnLlamar.onclick = async () => {
+        try {
+            console.log("📞 Iniciando oferta de llamada...");
+            const oferta = await peerConnection.createOffer();
+            await peerConnection.setLocalDescription(oferta);
+            ws.send(JSON.stringify({ tipo: 'oferta', usuario: miNombre, oferta: oferta }));
+        } catch (err) {
+            console.error("❌ Error al llamar:", err);
+        }
+    };
+
+    document.getElementById('enviar').onclick = () => {
+        const texto = document.getElementById('mensaje').value;
+        if (texto && ws) {
+            ws.send(JSON.stringify({ tipo: 'chat', usuario: miNombre, texto: texto }));
+            mostrarMensaje(miNombre, texto);
+            document.getElementById('mensaje').value = '';
+        }
+    };
+
+    function mostrarMensaje(autor, texto) {
+        const chatDiv = document.getElementById('chat');
+        const esMio = (autor === miNombre);
+
+        // Contenedor del mensaje (maneja la alineación)
+        const contenedor = document.createElement('div');
+        contenedor.className = `flex w-full ${esMio ? 'justify-end' : 'justify-start'}`;
+
+        // Burbuja del mensaje
+        const burbuja = document.createElement('div');
+        // Si es mío: azulito/acento. Si es de otro: gris superficie.
+        burbuja.className = `max-w-[80%] p-3 rounded-2xl text-sm shadow-sm ${
+            esMio 
+            ? 'bg-[#89b4fa] text-[#11111b] rounded-tr-none' 
+            : 'bg-[#313244] text-[#cdd6f4] rounded-tl-none'
+        }`;
+
+        burbuja.innerHTML = `
+            <div class="text-[10px] font-bold uppercase tracking-wider opacity-60 mb-1">
+                ${autor}
+            </div>
+            <div class="leading-relaxed break-words">
+                ${texto}
+            </div>
+        `;
+
+        contenedor.appendChild(burbuja);
+        chatDiv.appendChild(contenedor);
+
+        // Auto-scroll al último mensaje
+        chatDiv.scrollTop = chatDiv.scrollHeight;
+    }
+</script>
+</body>
+</html>
